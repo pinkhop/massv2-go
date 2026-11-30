@@ -38,6 +38,7 @@ package massv2
 import (
 	"errors"
 	"math"
+	"slices"
 
 	"gonum.org/v1/gonum/dsp/fourier"
 	"gonum.org/v1/gonum/stat"
@@ -81,22 +82,21 @@ func MASSV2(timeSeries, query []float64) (distances []float64, err error) {
 	}
 
 	// Compute sliding window statistics for the time-series
-	timeSeriesMeans, timeSeriesSigmas := slidingMeanStddev(timeSeries, m)
+	timeSeriesMeans, timeSeriesSigmas := slidingMeanStdDev(timeSeries, m)
 
 	// Prepare the query for convolution: reverse the query
-	reversedQuery := make([]float64, m)
-	for i := range m {
-		reversedQuery[i] = query[m-1-i]
-	}
+	reversedQuery := slices.Clone(query)
+	slices.Reverse(reversedQuery)
 
-	// Compute the dot products using linear FFT convolution. We know that
-	// timeSeries and reversedQuery cannot be empty due to the checks we
-	// performed above, so we do not need to check the error.
-	dotProducts, _ := fftConvolutionLinear(timeSeries, reversedQuery)
+	// Compute the dot products using linear FFT convolution
+	dotProducts, err := fftConvolutionLinear(timeSeries, reversedQuery)
+	if err != nil {
+		return nil, err
+	}
 
 	// Compute z-normalized Euclidean distances
 	distances = make([]float64, n-m+1)
-	for i := 0; i < len(distances); i++ {
+	for i := range distances {
 		if timeSeriesSigmas[i] == 0 {
 			distances[i] = math.Inf(1) // infinite distance for zero variance subsequences
 			continue
@@ -109,19 +109,16 @@ func MASSV2(timeSeries, query []float64) (distances []float64, err error) {
 		//     dist = 2*(m-(z(m:n)-m*meanx(m:n)*meany)./(sigmax(m:n)*sigmay));
 		//     dist = sqrt(dist);
 		normalizedDot := (dotProducts[m+i-1] - float64(m)*timeSeriesMeans[i]*queryMean) / (timeSeriesSigmas[i] * querySigma) // = m * rho
-		distSquared := 2.0 * (float64(m) - normalizedDot)
-		if distSquared < 0 {
-			distSquared = 0
-		}
+		distSquared := max(2.0*(float64(m)-normalizedDot), 0)
 		distances[i] = math.Sqrt(distSquared)
 	}
 
 	return distances, nil
 }
 
-// fftConvolutionLinear performs linear convolution of 'signal' (len n)
-// with 'kernel' (effective len m), using FFT zero-padding. Returns an error
-// when signal or kernel are empty or nil.
+// fftConvolutionLinear performs linear convolution of signal (len n) with
+// kernel (effective len m), using FFT zero-padding. Returns an error when
+// signal or kernel are empty or nil.
 func fftConvolutionLinear(signal, kernel []float64) ([]float64, error) {
 	n := len(signal)
 	m := len(kernel)
@@ -129,39 +126,39 @@ func fftConvolutionLinear(signal, kernel []float64) ([]float64, error) {
 		return nil, errEmptyFFTConvolutionInputs
 	}
 
-	convLen := nextPow2(n + m - 1)
+	convolutionLen := nextPowerOfTwo(n + m - 1)
 
-	fft := fourier.NewCmplxFFT(convLen)
+	fft := fourier.NewCmplxFFT(convolutionLen)
 
-	a := make([]complex128, convLen)
-	b := make([]complex128, convLen)
+	paddedSignal := make([]complex128, convolutionLen)
+	paddedKernel := make([]complex128, convolutionLen)
 
 	for i := range n {
-		a[i] = complex(signal[i], 0)
+		paddedSignal[i] = complex(signal[i], 0)
 	}
 	for i := range m {
-		b[i] = complex(kernel[i], 0)
+		paddedKernel[i] = complex(kernel[i], 0)
 	}
 
-	A := fft.Coefficients(nil, a)
-	B := fft.Coefficients(nil, b)
+	signalSpectrum := fft.Coefficients(nil, paddedSignal)
+	kernelSpectrum := fft.Coefficients(nil, paddedKernel)
 
-	for i := range convLen {
-		A[i] *= B[i]
+	for i := range convolutionLen {
+		signalSpectrum[i] *= kernelSpectrum[i]
 	}
 
-	c := fft.Sequence(nil, A)
+	convolution := fft.Sequence(nil, signalSpectrum)
 
-	out := make([]float64, n+m-1)
-	scale := float64(convLen) // gonum FFT is unnormalized
-	for i := range out {
-		out[i] = real(c[i]) / scale
+	result := make([]float64, n+m-1)
+	scale := float64(convolutionLen) // gonum FFT is unnormalized
+	for i := range result {
+		result[i] = real(convolution[i]) / scale
 	}
-	return out, nil
+	return result, nil
 }
 
-// nextPow2 returns the smallest power of two >= x
-func nextPow2(x int) int {
+// nextPowerOfTwo returns the smallest power of two >= x.
+func nextPowerOfTwo(x int) int {
 	p := 1
 	for p < x {
 		p <<= 1
@@ -169,9 +166,9 @@ func nextPow2(x int) int {
 	return p
 }
 
-// slidingMeanStddev computes the mean and standard deviation of every sliding
+// slidingMeanStdDev computes the mean and standard deviation of every sliding
 // window in data of size windowSize.
-func slidingMeanStddev(data []float64, windowSize int) (means, sigmas []float64) {
+func slidingMeanStdDev(data []float64, windowSize int) (means, sigmas []float64) {
 	n := len(data)
 	if windowSize > n {
 		return nil, nil
@@ -188,10 +185,7 @@ func slidingMeanStddev(data []float64, windowSize int) (means, sigmas []float64)
 		sumOfSquares += data[i] * data[i]
 	}
 	means[0] = sum / windowSizeF64
-	variance := sumOfSquares/windowSizeF64 - means[0]*means[0]
-	if variance < 0 { // handle floating point imprecision, prevent sqrt of negative value
-		variance = 0
-	}
+	variance := max(sumOfSquares/windowSizeF64-means[0]*means[0], 0)
 	sigmas[0] = math.Sqrt(variance)
 
 	// Slide the window and update mean and standard deviations incrementally
@@ -218,10 +212,7 @@ func slidingMeanStddev(data []float64, windowSize int) (means, sigmas []float64)
 
 		// Compute the mean and standard deviation for the updated window
 		means[i] = sum / windowSizeF64
-		variance = sumOfSquares/windowSizeF64 - means[i]*means[i]
-		if variance < 0 { // handle floating point imprecision, prevent sqrt of negative value
-			variance = 0
-		}
+		variance = max(sumOfSquares/windowSizeF64-means[i]*means[i], 0)
 		sigmas[i] = math.Sqrt(variance)
 	}
 
