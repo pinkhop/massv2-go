@@ -19,9 +19,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v5
         with:
-          go-version: '1.25.1'
+          go-version-file: go.mod
 
       - name: gofmt
         run: gofmt -d -e -s -l .
@@ -30,7 +30,7 @@ jobs:
         run: go vet ./...
 
       - name: go fix
-        run: go fix ./... | grep -q . && exit 1 || true
+        run: test -z "$(go fix -diff ./...)"
 
   test:
     runs-on: ubuntu-latest
@@ -38,12 +38,12 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v5
         with:
-          go-version: '1.25.1'
+          go-version-file: go.mod
 
       - name: Test
-        run: go test -v ./...
+        run: go test -race -v ./...
 
   build:
     runs-on: ubuntu-latest
@@ -51,9 +51,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v5
         with:
-          go-version: '1.25.1'
+          go-version-file: go.mod
 
       - name: Build
         run: go build -v ./...
