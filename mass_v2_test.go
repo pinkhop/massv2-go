@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
@@ -52,8 +53,7 @@ func BenchmarkMASSV2_withMEqual200(b *testing.B) {
 		query := generateSyntheticData(queryLength, 84)
 
 		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				_, err := MASSV2(timeSeries, query)
 				if err != nil {
 					b.Fatalf("MASSV2 failed: %v", err)
@@ -72,8 +72,7 @@ func BenchmarkMASSV2_withMEqual1000(b *testing.B) {
 		query := generateSyntheticData(queryLength, 84)
 
 		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				_, err := MASSV2(timeSeries, query)
 				if err != nil {
 					b.Fatalf("MASSV2 failed: %v", err)
@@ -92,8 +91,7 @@ func BenchmarkMASSV2_withMEqual5000(b *testing.B) {
 		query := generateSyntheticData(queryLength, defaultSeed0, defaultSeed1)
 
 		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				_, err := MASSV2(timeSeries, query)
 				if err != nil {
 					b.Fatalf("MASSV2 failed: %v", err)
@@ -106,12 +104,10 @@ func BenchmarkMASSV2_withMEqual5000(b *testing.B) {
 ////////////////////////////////////////////////////////////////////////////////
 // TESTS
 
-func TestMASSV2_BasicFunctionality(t *testing.T) {
-	t.Parallel() // this test is stateless and can be run in parallel with other tests
+func TestMASSV2_KnownPattern_FindsExactMatch(t *testing.T) {
+	t.Parallel()
 
-	// GIVEN (set up)
-
-	// Simple test case with a known pattern
+	// GIVEN
 	timeSeries := []float64{1.1, 1.9, 4.1, 8.1, 15.8, 15.1, 12.9, 9.25, 1.2, 0.1}
 	query := []float64{4.1, 8.1, 15.8}
 	const (
@@ -119,28 +115,23 @@ func TestMASSV2_BasicFunctionality(t *testing.T) {
 		expectedMotifIndex = 2
 	)
 
-	// WHEN (operation under test)
-
+	// WHEN
 	actualDistances, err := MASSV2(timeSeries, query)
-
-	// THEN (assertions)
-
+	// THEN
 	if err != nil {
 		t.Fatalf("MASSV2 failed: %v", err)
 	}
 
 	if len(actualDistances) != expectedLength {
-		t.Errorf("expected %d distances, got %d", expectedLength, len(actualDistances))
+		t.Fatalf("expected %d distances, got %d", expectedLength, len(actualDistances))
 	}
 
-	// All distances should be non-negative
 	for i, dist := range actualDistances {
 		if dist < 0 {
 			t.Errorf("found negative distance %f at index %d", dist, i)
 		}
 	}
 
-	// The perfect match should be at index 2 (subsequence [3,4,5])
 	minIdx := 0
 	minDist := actualDistances[0]
 	for i, dist := range actualDistances {
@@ -154,176 +145,204 @@ func TestMASSV2_BasicFunctionality(t *testing.T) {
 		t.Errorf("expected perfect match at index %d, got index %d with distance %f\ndistances=%#v", expectedMotifIndex, minIdx, minDist, actualDistances)
 	}
 
-	// The perfect match should have a distance very close to 0
 	if minDist > floatToleranceForMASSV2Test {
 		t.Errorf("expected perfect match distance to be very close to 0.0, got %e", minDist)
 	}
 }
 
-func TestMASSV2_SelfMatch(t *testing.T) {
-	t.Parallel() // this test is stateless and can be run in parallel with other tests
+func TestMASSV2_QueryExtractedFromTimeSeries_FindsZeroDistanceAtOrigin(t *testing.T) {
+	t.Parallel()
 
-	// Test with a query taken from the time series itself
+	// GIVEN
 	timeSeries := generateSyntheticData(100, defaultSeed0, defaultSeed1)
-	startIdx := 20
-	queryLength := 10
-	query := make([]float64, queryLength)
-	copy(query, timeSeries[startIdx:startIdx+queryLength])
+	const (
+		startIdx    = 20
+		queryLength = 10
+	)
+	query := slices.Clone(timeSeries[startIdx : startIdx+queryLength])
 
+	// WHEN
 	distances, err := MASSV2(timeSeries, query)
+	// THEN
 	if err != nil {
 		t.Fatalf("MASSV2 failed: %v", err)
 	}
 
-	// The perfect match should be at startIdx
 	if !almostEqual(distances[startIdx], 0, floatToleranceForMASSV2Test) {
-		t.Errorf("Self-match at index %d should have distance ~0, got %.12e", startIdx, distances[startIdx])
+		t.Errorf("self-match at index %d should have distance ~0, got %.12e", startIdx, distances[startIdx])
 	}
 }
 
-func TestMASSV2_IdenticalElements(t *testing.T) {
-	t.Parallel() // this test is stateless and can be run in parallel with other tests
+func TestMASSV2_RepeatedLinearPatterns_FindsAllExactMatches(t *testing.T) {
+	t.Parallel()
 
-	// Test with repeated patterns
+	// GIVEN
 	timeSeries := []float64{1, 2, 3, -3, -2, -1, 4, 5, 6, 12, 24}
 	query := []float64{1, 2, 3}
+	perfectMatches := []int{0, 3, 6}
 
+	// WHEN
 	distances, err := MASSV2(timeSeries, query)
+	// THEN
 	if err != nil {
 		t.Fatalf("MASSV2 failed: %v", err)
 	}
 
-	// Should find perfect matches at indices 0, 3, 6
-	perfectMatches := []int{0, 3, 6}
 	for _, idx := range perfectMatches {
 		if !almostEqual(distances[idx], 0, floatToleranceForMASSV2Test) {
-			t.Errorf("Expected perfect match at index %d, got distance %.12e", idx, distances[idx])
+			t.Errorf("expected perfect match at index %d, got distance %.12e", idx, distances[idx])
 		}
 	}
 }
 
-func TestMASSV2_ErrorCases(t *testing.T) {
-	t.Parallel() // this test is stateless and can be run in parallel with other tests
+func TestMASSV2_InvalidInputs_ReturnsExpectedError(t *testing.T) {
+	t.Parallel()
 
 	tests := []struct {
-		name       string
-		timeSeries []float64
-		query      []float64
-		expectErr  bool
+		name        string
+		timeSeries  []float64
+		query       []float64
+		expectedErr error
 	}{
 		{
-			name:       "Empty time series",
-			timeSeries: []float64{},
-			query:      []float64{1, 2, 3},
-			expectErr:  true,
+			name:        "empty time series returns ErrEmptyTimeSeries",
+			timeSeries:  []float64{},
+			query:       []float64{1, 2, 3},
+			expectedErr: ErrEmptyTimeSeries,
 		},
 		{
-			name:       "Empty query",
-			timeSeries: []float64{1, 2, 3, 4, 5},
-			query:      []float64{},
-			expectErr:  true,
+			name:        "nil time series returns ErrEmptyTimeSeries",
+			timeSeries:  nil,
+			query:       []float64{1, 2, 3},
+			expectedErr: ErrEmptyTimeSeries,
 		},
 		{
-			name:       "Query longer than time series",
-			timeSeries: []float64{1, 2, 3},
-			query:      []float64{1, 2, 3, 4, 5},
-			expectErr:  true,
+			name:        "empty query returns ErrEmptyQuery",
+			timeSeries:  []float64{1, 2, 3, 4, 5},
+			query:       []float64{},
+			expectedErr: ErrEmptyQuery,
 		},
 		{
-			name:       "Zero variance query",
-			timeSeries: []float64{1, 2, 3, 4, 5},
-			query:      []float64{2, 2, 2},
-			expectErr:  true,
+			name:        "nil query returns ErrEmptyQuery",
+			timeSeries:  []float64{1, 2, 3, 4, 5},
+			query:       nil,
+			expectedErr: ErrEmptyQuery,
 		},
 		{
-			name:       "Valid input",
-			timeSeries: []float64{1, 2, 3, 4, 5},
-			query:      []float64{2, 3, 4},
-			expectErr:  false,
+			name:        "query longer than time series returns ErrQueryLongerThanTimeSeries",
+			timeSeries:  []float64{1, 2, 3},
+			query:       []float64{1, 2, 3, 4, 5},
+			expectedErr: ErrQueryLongerThanTimeSeries,
+		},
+		{
+			name:        "zero variance query returns ErrQueryHasZeroVariance",
+			timeSeries:  []float64{1, 2, 3, 4, 5},
+			query:       []float64{2, 2, 2},
+			expectedErr: ErrQueryHasZeroVariance,
+		},
+		{
+			name:        "valid input returns no error",
+			timeSeries:  []float64{1, 2, 3, 4, 5},
+			query:       []float64{2, 3, 4},
+			expectedErr: nil,
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := MASSV2(tt.timeSeries, tt.query)
-			if (err != nil) != tt.expectErr {
-				t.Errorf("Expected error: %v, got error: %v", tt.expectErr, err != nil)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// WHEN
+			_, err := MASSV2(tc.timeSeries, tc.query)
+
+			// THEN
+			if tc.expectedErr == nil {
+				if err != nil {
+					t.Errorf("expected no error, got %v", err)
+				}
+				return
+			}
+
+			if !errors.Is(err, tc.expectedErr) {
+				t.Errorf("expected error %v, got %v", tc.expectedErr, err)
 			}
 		})
 	}
 }
 
-func TestMASSV2_ZeroVarianceSubsequences(t *testing.T) {
-	t.Parallel() // this test is stateless and can be run in parallel with other tests
+func TestMASSV2_ZeroVarianceSubsequences_ReturnsInfiniteDistance(t *testing.T) {
+	t.Parallel()
 
-	// Time series with constant subsequences
+	// GIVEN
 	timeSeries := []float64{1, 1, 1, 2, 3, 4, 5, 5, 5, 6}
 	query := []float64{2, 3, 4}
 
+	// WHEN
 	distances, err := MASSV2(timeSeries, query)
+	// THEN
 	if err != nil {
 		t.Fatalf("MASSV2 failed: %v", err)
 	}
 
-	// Subsequences with zero variance should have infinite distance
-	// [1,1,1] at index 0, [5,5,5] at index 6
+	// Subsequences with zero variance: [1,1,1] at index 0, [5,5,5] at index 6
 	if !math.IsInf(distances[0], 1) {
-		t.Errorf("Expected infinite distance for zero variance subsequence at index 0, got %f", distances[0])
+		t.Errorf("expected infinite distance for zero variance subsequence at index 0, got %f", distances[0])
 	}
 	if !math.IsInf(distances[6], 1) {
-		t.Errorf("Expected infinite distance for zero variance subsequence at index 6, got %f", distances[6])
+		t.Errorf("expected infinite distance for zero variance subsequence at index 6, got %f", distances[6])
 	}
 
-	// Perfect match should be at index 3
-	perfectMatchIdx := 3
+	const perfectMatchIdx = 3
 	if !almostEqual(distances[perfectMatchIdx], 0, floatToleranceForMASSV2Test) {
-		t.Errorf("Expected perfect match at index %d, got distance %f", perfectMatchIdx, distances[perfectMatchIdx])
+		t.Errorf("expected perfect match at index %d, got distance %f", perfectMatchIdx, distances[perfectMatchIdx])
 	}
 }
 
-func TestMASSV2_SineWavePattern(t *testing.T) {
-	t.Parallel() // this test is stateless and can be run in parallel with other tests
+func TestMASSV2_PeriodicSineWave_FindsPeriodicMatches(t *testing.T) {
+	t.Parallel()
 
-	// Generate sine wave and search for a pattern within it
-	const n = 1000
+	// GIVEN
+	const (
+		n           = 1000
+		queryStart  = 100
+		queryLength = 50
+	)
 	timeSeries := generateSineWave(n, 0.1, 1.0, 0)
-
-	// Extract a query from the sine wave
-	queryStart := 100
-	queryLength := 50
 	query := timeSeries[queryStart : queryStart+queryLength]
 
+	// WHEN
 	distances, err := MASSV2(timeSeries, query)
+	// THEN
 	if err != nil {
 		t.Fatalf("MASSV2 failed: %v", err)
 	}
 
-	// Should find the perfect match at queryStart
 	if !almostEqual(distances[queryStart], 0, floatToleranceForMASSV2Test) {
-		t.Errorf("Expected perfect match at index %d, got distance %.12e", queryStart, distances[queryStart])
+		t.Errorf("expected perfect match at index %d, got distance %.12e", queryStart, distances[queryStart])
 	}
 
-	// Due to periodicity of sine wave, should find other good matches
 	goodMatches := 0
 	for _, dist := range distances {
-		if dist < 0.1 { // threshold for "good" match
+		if dist < 0.1 {
 			goodMatches++
 		}
 	}
 
 	if goodMatches < 2 {
-		t.Errorf("Expected multiple good matches in periodic data, found only %d", goodMatches)
+		t.Errorf("expected multiple good matches in periodic data, found only %d", goodMatches)
 	}
 }
 
-func TestMASSV2_NumericalStability(t *testing.T) {
-	t.Parallel() // this test is stateless and can be run in parallel with other tests
+func TestMASSV2_VaryingScales_PreservesExactMatch(t *testing.T) {
+	t.Parallel()
 
-	// Test with various scales to check numerical stability
 	scales := []float64{1e-5, 1e-3, 1, 1e3, 1e5}
 
 	for _, scale := range scales {
-		t.Run(fmt.Sprintf("Scale_%e", scale), func(t *testing.T) {
+		t.Run(fmt.Sprintf("scale_%e", scale), func(t *testing.T) {
+			t.Parallel()
+
+			// GIVEN
 			baseData := []float64{-1, 1, 4, 5, 6, 6, 8, 12, 20, 36}
 			timeSeries := make([]float64, len(baseData))
 			for i, v := range baseData {
@@ -331,12 +350,13 @@ func TestMASSV2_NumericalStability(t *testing.T) {
 			}
 			query := []float64{3 * scale, 4 * scale, 5 * scale}
 
+			// WHEN
 			distances, err := MASSV2(timeSeries, query)
+			// THEN
 			if err != nil {
 				t.Fatalf("MASSV2 failed at scale %e: %v", scale, err)
 			}
 
-			// Find the minimum distance (should be at index 2)
 			minIdx := 0
 			minDist := distances[0]
 			for i, dist := range distances {
@@ -347,55 +367,54 @@ func TestMASSV2_NumericalStability(t *testing.T) {
 			}
 
 			if minIdx != 2 {
-				t.Errorf("At scale %e: expected perfect match at index 2, got index %d", scale, minIdx)
+				t.Errorf("at scale %e: expected perfect match at index 2, got index %d", scale, minIdx)
 			}
 
 			if minDist > floatToleranceForMASSV2Test {
-				t.Errorf("At scale %e: perfect match distance %.12e should be close to 0", scale, minDist)
+				t.Errorf("at scale %e: perfect match distance %.12e should be close to 0", scale, minDist)
 			}
 		})
 	}
 }
 
-// Performance test to verify O(n log n) complexity
-func TestMASSV2_TimeComplexity(t *testing.T) {
+func TestMASSV2_IncreasingSizes_ScalesSubQuadratically(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping time complexity test in short mode")
 	}
-	t.Parallel() // this test is stateless and can be run in parallel with other tests
+	t.Parallel()
 
-	// Test different sizes to verify O(n log n) complexity
+	// GIVEN
 	sizes := []int{1000, 2000, 4000, 8000}
-	queryLength := 50
-	times := make([]time.Duration, len(sizes))
-
+	const queryLength = 50
+	inputs := make([][]float64, len(sizes))
 	for i, n := range sizes {
-		timeSeries := generateSyntheticData(n, 12345)
-		query := generateSyntheticData(queryLength, 54321)
+		inputs[i] = generateSyntheticData(n, 12345)
+	}
+	query := generateSyntheticData(queryLength, 54321)
 
+	// WHEN
+	times := make([]time.Duration, len(sizes))
+	for i, timeSeries := range inputs {
 		start := time.Now()
 		_, err := MASSV2(timeSeries, query)
 		elapsed := time.Since(start)
-
 		if err != nil {
-			t.Fatalf("MASSV2 failed for size %d: %v", n, err)
+			t.Fatalf("MASSV2 failed for size %d: %v", sizes[i], err)
 		}
 
 		times[i] = elapsed
-		t.Logf("Size %d: %v", n, elapsed)
+		t.Logf("Size %d: %v", sizes[i], elapsed)
 	}
 
-	// Verify that execution time grows sub-quadratically
-	// For O(n log n), doubling input size should roughly double time (plus log factor)
+	// THEN
 	for i := 1; i < len(sizes); i++ {
 		ratio := float64(times[i]) / float64(times[i-1])
 		sizeRatio := float64(sizes[i]) / float64(sizes[i-1])
 		logRatio := math.Log(float64(sizes[i])) / math.Log(float64(sizes[i-1]))
 		expectedRatio := sizeRatio * logRatio
 
-		// Allow for some variance due to system factors
 		if ratio > expectedRatio*3 {
-			t.Errorf("Time complexity appears worse than O(n log n): size ratio %.1f, time ratio %.1f, expected ~%.1f",
+			t.Errorf("time complexity appears worse than O(n log n): size ratio %.1f, time ratio %.1f, expected ~%.1f",
 				sizeRatio, ratio, expectedRatio)
 		}
 
@@ -404,138 +423,162 @@ func TestMASSV2_TimeComplexity(t *testing.T) {
 	}
 }
 
-// Property-based test using random data
-func TestMASSV2_Properties(t *testing.T) {
-	t.Parallel() // this test is stateless and can be run in parallel with other tests
+func TestMASSV2_RandomData_SatisfiesLengthAndNonNegativity(t *testing.T) {
+	t.Parallel()
 
 	seed := []uint64{defaultSeed0, defaultSeed1}
 	prng := newPRNG(seed...)
 
 	const numTests = 50
 	for i := range numTests {
+		// GIVEN
 		n := prng.IntN(500) + 100 // 100 to 600
 		m := prng.IntN(n/2) + 3   // 3 to n/2
-
 		timeSeries := generateSyntheticData(n, seed...)
 		query := generateSyntheticData(m, seed[1], seed[0])
 
-		// Ensure query has non-zero variance
-		querySigma := stat.StdDev(query, nil)
-		if querySigma == 0 {
-			continue // Skip this iteration
+		if stat.PopStdDev(query, nil) < floatTolerance {
+			continue
 		}
 
-		distances, err := MASSV2(timeSeries, query)
-		if err != nil {
-			t.Fatalf("MASSV2 failed on iteration %d (n=%d, m=%d): %v", i, n, m, err)
-		}
+		t.Run(fmt.Sprintf("case_%d_n=%d_m=%d", i, n, m), func(t *testing.T) {
+			t.Parallel()
 
-		// Properties that should always hold:
-
-		// 1. Correct number of distances
-		expectedLength := n - m + 1
-		if len(distances) != expectedLength {
-			t.Errorf("Iteration %d: expected %d distances, got %d", i, expectedLength, len(distances))
-		}
-
-		// 2. All distances should be non-negative
-		for j, dist := range distances {
-			if dist < 0 && !math.IsInf(dist, 1) {
-				t.Errorf("Iteration %d: distance[%d] = %f should be non-negative", i, j, dist)
-			}
-		}
-
-		// 3. Self-match test: insert query into time series and verify perfect match
-		if n > 2*m {
-			insertPos := m // Insert after first m elements
-			testSeries := make([]float64, n)
-			copy(testSeries[:insertPos], timeSeries[:insertPos])
-			copy(testSeries[insertPos:insertPos+m], query)
-			copy(testSeries[insertPos+m:], timeSeries[insertPos+m:])
-
-			selfDistances, err := MASSV2(testSeries, query)
+			// WHEN
+			distances, err := MASSV2(timeSeries, query)
+			// THEN
 			if err != nil {
-				continue // Skip if this fails due to numerical issues
+				t.Fatalf("MASSV2 failed (n=%d, m=%d): %v", n, m, err)
 			}
 
-			if len(selfDistances) > insertPos && selfDistances[insertPos] > floatToleranceForMASSV2Test {
-				t.Errorf("Iteration %d: self-match distance %f should be close to 0", i, selfDistances[insertPos])
+			expectedLength := n - m + 1
+			if len(distances) != expectedLength {
+				t.Errorf("expected %d distances, got %d", expectedLength, len(distances))
 			}
-		}
+
+			for j, dist := range distances {
+				if dist < 0 && !math.IsInf(dist, 1) {
+					t.Errorf("distance[%d] = %f should be non-negative", j, dist)
+				}
+			}
+		})
 	}
 }
 
-func TestFFTConvolutionLinear(t *testing.T) {
-	t.Parallel() // this test is stateless and can be run in parallel with other tests
+func TestMASSV2_InsertedQuery_FindsSelfMatchNearZero(t *testing.T) {
+	t.Parallel()
 
-	type TestCase struct {
-		Name                string
-		InputSignal         []float64
-		InputKernel         []float64
-		ExpectedDotProducts []float64
-		ExpectedError       error
+	seed := []uint64{defaultSeed0, defaultSeed1}
+	prng := newPRNG(seed...)
+
+	const numTests = 50
+	for i := range numTests {
+		// GIVEN
+		n := prng.IntN(500) + 100 // 100 to 600
+		m := prng.IntN(n/2) + 3   // 3 to n/2
+		if n <= 2*m {
+			continue
+		}
+
+		timeSeries := generateSyntheticData(n, seed...)
+		query := generateSyntheticData(m, seed[1], seed[0])
+		if stat.PopStdDev(query, nil) < floatTolerance {
+			continue
+		}
+
+		insertPos := m
+		testSeries := slices.Clone(timeSeries)
+		copy(testSeries[insertPos:insertPos+m], query)
+
+		t.Run(fmt.Sprintf("case_%d_n=%d_m=%d", i, n, m), func(t *testing.T) {
+			t.Parallel()
+
+			// WHEN
+			selfDistances, err := MASSV2(testSeries, query)
+			// THEN
+			if err != nil {
+				t.Fatalf("MASSV2 failed (n=%d, m=%d): %v", n, m, err)
+			}
+
+			if len(selfDistances) <= insertPos {
+				t.Fatalf("expected at least %d distances, got %d", insertPos+1, len(selfDistances))
+			}
+
+			if selfDistances[insertPos] > floatToleranceForMASSV2Test {
+				t.Errorf("self-match distance %f should be close to 0", selfDistances[insertPos])
+			}
+		})
+	}
+}
+
+func TestFFTConvolutionLinear_Inputs_ReturnsExpectedDotProductsOrError(t *testing.T) {
+	t.Parallel()
+
+	type testCase struct {
+		name                string
+		inputSignal         []float64
+		inputKernel         []float64
+		expectedDotProducts []float64
+		expectedError       error
 	}
 
-	testCases := []TestCase{
+	testCases := []testCase{
 		{
-			Name:                "basic functionality",
-			InputSignal:         []float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
-			InputKernel:         []float64{5, 4, 3},
-			ExpectedDotProducts: []float64{5, 14, 26, 38, 50, 62, 74, 86, 98, 110, 67, 30},
+			name:                "basic functionality",
+			inputSignal:         []float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
+			inputKernel:         []float64{5, 4, 3},
+			expectedDotProducts: []float64{5, 14, 26, 38, 50, 62, 74, 86, 98, 110, 67, 30},
 		},
 		{
-			Name:          "empty signal should return error",
-			InputSignal:   []float64{},
-			InputKernel:   []float64{5, 4, 3},
-			ExpectedError: errEmptyFFTConvolutionInputs,
+			name:          "empty signal returns error",
+			inputSignal:   []float64{},
+			inputKernel:   []float64{5, 4, 3},
+			expectedError: errEmptyFFTConvolutionInputs,
 		},
 		{
-			Name:          "nil signal should return error",
-			InputSignal:   nil,
-			InputKernel:   []float64{5, 4, 3},
-			ExpectedError: errEmptyFFTConvolutionInputs,
+			name:          "nil signal returns error",
+			inputSignal:   nil,
+			inputKernel:   []float64{5, 4, 3},
+			expectedError: errEmptyFFTConvolutionInputs,
 		},
 		{
-			Name:          "empty kernel should return error",
-			InputSignal:   []float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
-			InputKernel:   []float64{},
-			ExpectedError: errEmptyFFTConvolutionInputs,
+			name:          "empty kernel returns error",
+			inputSignal:   []float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
+			inputKernel:   []float64{},
+			expectedError: errEmptyFFTConvolutionInputs,
 		},
 		{
-			Name:          "nil signal should return error",
-			InputSignal:   []float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
-			InputKernel:   nil,
-			ExpectedError: errEmptyFFTConvolutionInputs,
+			name:          "nil kernel returns error",
+			inputSignal:   []float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
+			inputKernel:   nil,
+			expectedError: errEmptyFFTConvolutionInputs,
 		},
 	}
 
 	for _, tc := range testCases {
-		t.Run(tc.Name, func(t *testing.T) {
-			// WHEN (operation under test)
-			actualDotProducts, err := fftConvolutionLinear(tc.InputSignal, tc.InputKernel)
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-			// THEN (assertions)
+			// WHEN
+			actualDotProducts, err := fftConvolutionLinear(tc.inputSignal, tc.inputKernel)
 
-			if err != nil && tc.ExpectedError == nil {
+			// THEN
+			if err != nil && tc.expectedError == nil {
 				t.Fatalf("fftConvolutionLinear failed: %v", err)
 			}
 
-			// When an error is expected, assert that we received it
-			if tc.ExpectedError != nil {
-				if !errors.Is(err, tc.ExpectedError) {
-					t.Errorf("expected error %v, got %v", tc.ExpectedError, err)
+			if tc.expectedError != nil {
+				if !errors.Is(err, tc.expectedError) {
+					t.Errorf("expected error %v, got %v", tc.expectedError, err)
 				}
-
-				// Since we expected an error, do not evaluate the dot
-				// products.
 				return
 			}
 
-			if len(actualDotProducts) != len(tc.ExpectedDotProducts) {
-				t.Fatalf("expected returned slice to have length %d, got length %d", len(tc.ExpectedDotProducts), len(actualDotProducts))
+			if len(actualDotProducts) != len(tc.expectedDotProducts) {
+				t.Fatalf("expected returned slice to have length %d, got length %d", len(tc.expectedDotProducts), len(actualDotProducts))
 			}
 
-			for i, expected := range tc.ExpectedDotProducts {
+			for i, expected := range tc.expectedDotProducts {
 				actual := actualDotProducts[i]
 				if !almostEqual(actual, expected, floatTolerance) {
 					t.Errorf("expected returned slice index %d to be %f, got %f", i, expected, actual)
@@ -545,73 +588,71 @@ func TestFFTConvolutionLinear(t *testing.T) {
 	}
 }
 
-// Test helper functions
-func TestSlidingMeanStddev(t *testing.T) {
-	t.Parallel() // this test is stateless and can be run in parallel with other tests
+func TestSlidingMeanStdDev_Windows_ComputesExpectedStats(t *testing.T) {
+	t.Parallel()
 
-	type TestCase struct {
-		Name            string
-		InputData       []float64
-		InputWindowSize int
-		ExpectedMeans   []float64
-		ExpectedSigmas  []float64
+	type testCase struct {
+		name            string
+		inputData       []float64
+		inputWindowSize int
+		expectedMeans   []float64
+		expectedSigmas  []float64
 	}
 
-	testCases := []TestCase{
+	testCases := []testCase{
 		{
-			Name:            "basic functionality",
-			InputData:       []float64{1, 2, 4, 8, 16},
-			InputWindowSize: 3,
-			ExpectedMeans:   []float64{2.3333333333, 4.6666666667, 9.3333333333}, // [1,2,4], [2,4,8], [4,8,16]
-			ExpectedSigmas:  []float64{1.2472191289, 2.4944382578, 4.9888765157}, // [1,2,4], [2,4,8], [4,8,16]
+			name:            "basic functionality",
+			inputData:       []float64{1, 2, 4, 8, 16},
+			inputWindowSize: 3,
+			expectedMeans:   []float64{2.3333333333, 4.6666666667, 9.3333333333}, // [1,2,4], [2,4,8], [4,8,16]
+			expectedSigmas:  []float64{1.2472191289, 2.4944382578, 4.9888765157}, // [1,2,4], [2,4,8], [4,8,16]
 		},
 		{
-			Name:            "empty or nil values when windowSize > len(data)",
-			InputData:       []float64{1, 2, 4, 8, 16, 32},
-			InputWindowSize: 7, // len(data) + 1
-			ExpectedMeans:   nil,
-			ExpectedSigmas:  nil,
+			name:            "nil values when windowSize exceeds len(data)",
+			inputData:       []float64{1, 2, 4, 8, 16, 32},
+			inputWindowSize: 7, // len(data) + 1
+			expectedMeans:   nil,
+			expectedSigmas:  nil,
 		},
 	}
 
 	for _, tc := range testCases {
-		t.Run(tc.Name, func(t *testing.T) {
-			// WHEN (operation under test)
-			actualMeans, actualSigmas := slidingMeanStddev(tc.InputData, tc.InputWindowSize)
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-			// THEN (assertions
+			// WHEN
+			actualMeans, actualSigmas := slidingMeanStdDev(tc.inputData, tc.inputWindowSize)
 
-			if len(actualMeans) != len(tc.ExpectedMeans) {
-				t.Errorf("expected %d sliding means, got %d", len(tc.ExpectedMeans), len(actualMeans))
+			// THEN
+			if len(actualMeans) != len(tc.expectedMeans) {
+				t.Fatalf("expected %d sliding means, got %d", len(tc.expectedMeans), len(actualMeans))
 			}
-			for i, expected := range tc.ExpectedMeans {
+			for i, expected := range tc.expectedMeans {
 				if !almostEqual(actualMeans[i], expected, floatTolerance) {
 					t.Errorf("expected sliding mean at %d to be %f, got %f", i, expected, actualMeans[i])
 				}
 			}
 
-			if len(actualSigmas) != len(tc.ExpectedSigmas) {
-				t.Errorf("expected %d sliding means, got %d", len(tc.ExpectedSigmas), len(actualSigmas))
+			if len(actualSigmas) != len(tc.expectedSigmas) {
+				t.Fatalf("expected %d sliding sigmas, got %d", len(tc.expectedSigmas), len(actualSigmas))
 			}
-			for i, expected := range tc.ExpectedSigmas {
+			for i, expected := range tc.expectedSigmas {
 				if !almostEqual(actualSigmas[i], expected, floatTolerance) {
-					t.Errorf("expected sliding mean at %d to be %f, got %f", i, expected, actualSigmas[i])
+					t.Errorf("expected sliding sigma at %d to be %f, got %f", i, expected, actualSigmas[i])
 				}
 			}
 		})
 	}
-
 }
 
-// `go test -short ./...` to skip this test
-func TestSlidingMeanStddev_FloatingPointAccumulationError(t *testing.T) {
+// Run `go test -short ./...` to skip this test.
+func TestSlidingMeanStdDev_LongSeries_MatchesNaiveWithinTolerance(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping floating point accumulation error test in short mode")
 	}
-	t.Parallel() // this test is stateless and can be run in parallel with other tests
+	t.Parallel()
 
-	// GIVEN (set up)
-
+	// GIVEN
 	const (
 		m = 60 * 24 // 1 day of observations @ 1-minute intervals
 
@@ -620,24 +661,14 @@ func TestSlidingMeanStddev_FloatingPointAccumulationError(t *testing.T) {
 		n = 60 * 24 * 366 * 10
 	)
 
-	// Create time-series
 	seed := []uint64{defaultSeed0, defaultSeed1}
-	prng := newPRNG(seed...)
 	ts := generateNoisySineWave(n, 97, 100, 0, seed...)
+	expectedMeans, expectedSigmas := naiveSlidingMeanStdDev(ts, m)
 
-	// Pick a subsequence of the time-series for the query
-	queryIdx := prng.IntN(n - m)
-	query := make([]float64, m)
-	copy(query, ts[queryIdx:queryIdx+m])
+	// WHEN
+	actualMeans, actualSigmas := slidingMeanStdDev(ts, m)
 
-	expectedMeans, expectedSigmas := naiveSlidingMeanStddev(ts, m)
-
-	// WHEN (operation under test)
-
-	actualMeans, actualSigmas := slidingMeanStddev(ts, m)
-
-	// THEN (assertions)
-
+	// THEN
 	if len(actualMeans) != len(expectedMeans) {
 		t.Fatalf("expected sliding means to have length %d, got %d", len(expectedMeans), len(actualMeans))
 	}
@@ -653,34 +684,34 @@ func TestSlidingMeanStddev_FloatingPointAccumulationError(t *testing.T) {
 		t.Errorf("last actual mean and the last expected mean differ by excessive margin: %e [seed: %v]", math.Abs(lastActualMean-lastExpectedMean), seed)
 	}
 
-	lastActualStddev := actualSigmas[lastIndex]
-	lastExpectedStddev := expectedSigmas[lastIndex]
-	if !almostEqual(lastActualStddev, lastExpectedStddev, floatToleranceForMASSV2Test) {
-		t.Errorf("last actual standard deviation and the last expected standard deviation differ by excessive margin: %e [seed: %v]", math.Abs(lastActualStddev-lastExpectedStddev), seed)
+	lastActualStdDev := actualSigmas[lastIndex]
+	lastExpectedStdDev := expectedSigmas[lastIndex]
+	if !almostEqual(lastActualStdDev, lastExpectedStdDev, floatToleranceForMASSV2Test) {
+		t.Errorf("last actual standard deviation and the last expected standard deviation differ by excessive margin: %e [seed: %v]", math.Abs(lastActualStdDev-lastExpectedStdDev), seed)
 	}
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 // HELPER FUNCTIONS
 
-// almostEqual is a helper function to check if two float64 values are equal,
-// allowing for a little tolerance due to floating point accumulation errors.
+// almostEqual reports whether two float64 values are within tolerance of each
+// other.
 func almostEqual(a, b, tolerance float64) bool {
 	return math.Abs(a-b) <= tolerance
 }
 
-// generateNoisySineWave is a helper function to generate sinusoidal data with
-// noise up to +-10% of amplitude.
+// generateNoisySineWave generates sinusoidal data with noise up to +-10% of
+// amplitude.
 func generateNoisySineWave(n int, frequency, amplitude, phase float64, seed ...uint64) []float64 {
 	noiseMax := math.Abs(amplitude) * 0.1
-	noiseStddev := noiseMax * 0.333
+	noiseStdDev := noiseMax * 0.333
 
 	prng := newPRNG(seed...)
 	data := make([]float64, n)
 	for i := range data {
 		data[i] = amplitude * math.Sin(2*math.Pi*frequency*float64(i)/float64(n)+phase)
 
-		noise := prng.NormFloat64() * noiseStddev
+		noise := prng.NormFloat64() * noiseStdDev
 		if math.Abs(noise) <= noiseMax {
 			data[i] += noise
 		}
@@ -689,7 +720,7 @@ func generateNoisySineWave(n int, frequency, amplitude, phase float64, seed ...u
 	return data
 }
 
-// generateSineWave is a helper function to generate sinusoidal data.
+// generateSineWave generates sinusoidal data.
 func generateSineWave(n int, frequency, amplitude, phase float64) []float64 {
 	data := make([]float64, n)
 	for i := range data {
@@ -698,7 +729,7 @@ func generateSineWave(n int, frequency, amplitude, phase float64) []float64 {
 	return data
 }
 
-// generateSyntheticData is a helper function to generate synthetic time-series
+// generateSyntheticData generates synthetic normally distributed time-series
 // data.
 func generateSyntheticData(n int, seed ...uint64) []float64 {
 	prng := newPRNG(seed...)
@@ -709,14 +740,10 @@ func generateSyntheticData(n int, seed ...uint64) []float64 {
 	return data
 }
 
-// naiveSlidingMeanStddev computes the mean and standard deviation of every
-// sliding window in data size windowSize by recomputing the entire content
+// naiveSlidingMeanStdDev computes the mean and standard deviation of every
+// sliding window in data of size windowSize by recomputing the entire content
 // of each window. This approach avoids floating-point accumulation error.
-//
-// This function exists for testing the output of slidingMeanStddev and
-// fine-tuning its algorithm to maximize efficiency while minimizing
-// computational overhead.
-func naiveSlidingMeanStddev(data []float64, windowSize int) (means, sigmas []float64) {
+func naiveSlidingMeanStdDev(data []float64, windowSize int) (means, sigmas []float64) {
 	n := len(data)
 	if windowSize > n {
 		return nil, nil
@@ -725,9 +752,7 @@ func naiveSlidingMeanStddev(data []float64, windowSize int) (means, sigmas []flo
 	means = make([]float64, n-windowSize+1)
 	sigmas = make([]float64, n-windowSize+1)
 
-	// Slide the window and recompute the mean and standard deviation from
-	// scratch for each window.
-	for i := 0; i <= n-windowSize; i++ {
+	for i := range n - windowSize + 1 {
 		means[i], sigmas[i] = stat.PopMeanStdDev(data[i:i+windowSize], nil)
 	}
 
