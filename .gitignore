@@ -181,4 +181,5 @@ $RECYCLE.BIN/
 ########################################
 # IGNORES
 # Project-specific files and directories to ignore go here.
+dist/
 

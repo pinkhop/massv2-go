@@ -38,192 +38,352 @@ package massv2
 import (
 	"errors"
 	"math"
+	"math/bits"
 
 	"gonum.org/v1/gonum/dsp/fourier"
-	"gonum.org/v1/gonum/stat"
 )
 
-const floatTolerance = 1e-6
+const (
+	// relZeroVarTol is the scale-relative threshold below which a query or
+	// time-series subsequence standard deviation is treated as zero variance.
+	relZeroVarTol = 1e-12
+
+	// smallestNormalFloat64 is the smallest positive normal IEEE 754 float64
+	// value (2^-1022). Values at or below this floor cannot be divided safely
+	// without subnormal precision loss or overflow.
+	smallestNormalFloat64 = 0x1p-1022
+
+	// extremeScaleHigh and extremeScaleLow bound the normal magnitude range in
+	// which squaring cannot overflow or underflow. Inputs outside this range
+	// are rescaled by an exact power of two during variance and FFT evaluation.
+	extremeScaleHigh      = 1e100
+	extremeScaleLow       = 1e-100
+	maxPowerOfTwoScaleExp = 1022
+)
 
 var (
 	ErrEmptyQuery                = errors.New("empty or nil query")
 	ErrEmptyTimeSeries           = errors.New("empty or nil time-series")
 	ErrQueryHasZeroVariance      = errors.New("query has zero variance (all values are the same)")
 	ErrQueryLongerThanTimeSeries = errors.New("query length exceeds time-series length")
+	ErrNonFiniteQuery            = errors.New("query contains non-finite value (NaN or Inf)")
+	ErrNonFiniteTimeSeries       = errors.New("time-series contains non-finite value (NaN or Inf)")
+	ErrTimeSeriesTooLarge        = errors.New("time-series length exceeds maximum FFT size")
 
-	errEmptyFFTConvolutionInputs = errors.New("empty or nil inputs for FFT convolution")
+	errInvalidFFTInputs = errors.New("invalid inputs for real circular FFT convolution")
 )
 
 // MASSV2 computes and returns the z-normalized Euclidean distance between the
 // query sequence and every subsequence of the same length in the time-series.
-// The algorithm operates in O(n log n) time with a space complexity of O(n).
+// The algorithm operates in O(n log n) time with O(n) space complexity.
 //
-// The time-series and query sequence must not be empty or nil. The query
-// cannot have zero variance (constant values) or be longer than the
-// time-series. An error is returned when the inputs are invalid.
+// Both timeSeries and query must be non-empty and contain only finite values
+// (NaN and ±Inf are rejected with ErrNonFiniteTimeSeries and
+// ErrNonFiniteQuery). The query must have length at least 2, must not exceed
+// the length of timeSeries, and must have non-zero variance (within a
+// scale-relative noise floor; otherwise ErrQueryHasZeroVariance is returned).
+//
+// Subsequences in timeSeries that are constant (zero variance within the
+// scale-relative noise floor) receive a distance of +Inf. All finite distances
+// lie in [0, 2*sqrt(len(query))].
 func MASSV2(timeSeries, query []float64) (distances []float64, err error) {
 	n := len(timeSeries)
 	m := len(query)
 
-	// Guard statements
 	if m <= 0 {
 		return nil, ErrEmptyQuery
-	} else if n <= 0 {
+	}
+	if n <= 0 {
 		return nil, ErrEmptyTimeSeries
-	} else if m > n {
+	}
+	if m > n {
 		return nil, ErrQueryLongerThanTimeSeries
 	}
 
-	// Compute query statistics
-	queryMean, querySigma := stat.PopMeanStdDev(query, nil)
-	if querySigma < floatTolerance { // values very close to 0 are treated like 0
+	// Validate finiteness and measure peak magnitude for query and time-series.
+	var queryMaxAbs float64
+	for _, v := range query {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, ErrNonFiniteQuery
+		}
+		if absV := math.Abs(v); absV > queryMaxAbs {
+			queryMaxAbs = absV
+		}
+	}
+
+	var tsSum, tsMaxAbs float64
+	for _, v := range timeSeries {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, ErrNonFiniteTimeSeries
+		}
+		tsSum += v
+		if absV := math.Abs(v); absV > tsMaxAbs {
+			tsMaxAbs = absV
+		}
+	}
+
+	fftLen, err := nextPowerOfTwo(n)
+	if err != nil {
+		return nil, err
+	}
+
+	// Compute query mean and population standard deviation using exact
+	// power-of-two rescaling when magnitudes are extreme and anchor shifting to
+	// preserve full mantissa precision under large DC offsets.
+	queryScale, _ := powerOfTwoScale(queryMaxAbs)
+	queryAnchor, scaledQueryRelMean, scaledQuerySigma := welfordMeanStdDev(query, queryScale)
+	if isFlatScaled(scaledQuerySigma, queryMaxAbs*queryScale, queryScale) {
 		return nil, ErrQueryHasZeroVariance
 	}
 
-	// Compute sliding window statistics for the time-series
-	timeSeriesMeans, timeSeriesSigmas := slidingMeanStddev(timeSeries, m)
-
-	// Prepare the query for convolution: reverse the query
-	reversedQuery := make([]float64, m)
-	for i := range m {
-		reversedQuery[i] = query[m-1-i]
+	// Short-circuit all-zero or subnormal time-series where every window is flat.
+	numWindows := n - m + 1
+	if tsMaxAbs <= smallestNormalFloat64 {
+		distances = make([]float64, numWindows)
+		for i := range distances {
+			distances[i] = math.Inf(1)
+		}
+		return distances, nil
 	}
 
-	// Compute the dot products using linear FFT convolution. We know that
-	// timeSeries and reversedQuery cannot be empty due to the checks we
-	// performed above, so we do not need to check the error.
-	dotProducts, _ := fftConvolutionLinear(timeSeries, reversedQuery)
+	// Compute time-series scaling and global mean for DC-offset removal.
+	tsScale, _ := powerOfTwoScale(tsMaxAbs)
+	var scaledTSMean float64
+	if tsScale == 1 {
+		scaledTSMean = tsSum / float64(n)
+	} else {
+		var scaledSum float64
+		for _, v := range timeSeries {
+			scaledSum += v * tsScale
+		}
+		scaledTSMean = scaledSum / float64(n)
+	}
 
-	// Compute z-normalized Euclidean distances
-	distances = make([]float64, n-m+1)
-	for i := 0; i < len(distances); i++ {
-		if timeSeriesSigmas[i] == 0 {
-			distances[i] = math.Inf(1) // infinite distance for zero variance subsequences
+	// Compute scaled sliding population standard deviations and window max
+	// magnitudes, staying in scaled coordinates to avoid overflow at ±MaxFloat64
+	// and redundant rescale round-trips.
+	scaledSigmas, scaledWindowMaxAbs := slidingStdDevAndMaxAbsScaled(timeSeries, m, tsScale)
+
+	// Prepare real circular FFT buffers: mean-centered time-series and
+	// pre-z-normalized reversed query, both zero-padded to fftLen.
+	paddedSignal := make([]float64, fftLen)
+	for i, v := range timeSeries {
+		paddedSignal[i] = v*tsScale - scaledTSMean
+	}
+
+	paddedKernel := make([]float64, fftLen)
+	for j, v := range query {
+		paddedKernel[m-1-j] = ((v*queryScale - queryAnchor) - scaledQueryRelMean) / scaledQuerySigma
+	}
+
+	conv, err := fftConvolveRealCircular(paddedSignal, paddedKernel)
+	if err != nil {
+		return nil, err
+	}
+
+	// Compute z-normalized Euclidean distances, reusing scaledSigmas
+	// (exact length n-m+1) to avoid an extra O(n) allocation.
+	mF64 := float64(m)
+	maxDistSquared := 4.0 * mF64
+	fftScale := float64(fftLen)
+
+	distances = scaledSigmas
+	for i, scaledSigma := range scaledSigmas {
+		if isFlatScaled(scaledSigma, scaledWindowMaxAbs[i], tsScale) {
+			distances[i] = math.Inf(1)
 			continue
 		}
 
-		// Apply z-normalized Euclidean distance formula.
-		//
-		// In the reference MATLAB implementation (which uses 1-based arrays),
-		// the computation is:
-		//     dist = 2*(m-(z(m:n)-m*meanx(m:n)*meany)./(sigmax(m:n)*sigmay));
-		//     dist = sqrt(dist);
-		normalizedDot := (dotProducts[m+i-1] - float64(m)*timeSeriesMeans[i]*queryMean) / (timeSeriesSigmas[i] * querySigma) // = m * rho
-		distSquared := 2.0 * (float64(m) - normalizedDot)
-		if distSquared < 0 {
-			distSquared = 0
-		}
+		// With a pre-z-normalized query (mean 0, stddev 1), dot / scaledSigma
+		// equals m * rho, where rho is the Pearson correlation coefficient.
+		dot := conv[m+i-1] / fftScale
+		distSquared := min(max(2.0*(mF64-dot/scaledSigma), 0), maxDistSquared)
 		distances[i] = math.Sqrt(distSquared)
 	}
 
 	return distances, nil
 }
 
-// fftConvolutionLinear performs linear convolution of 'signal' (len n)
-// with 'kernel' (effective len m), using FFT zero-padding. Returns an error
-// when signal or kernel are empty or nil.
-func fftConvolutionLinear(signal, kernel []float64) ([]float64, error) {
-	n := len(signal)
-	m := len(kernel)
-	if n == 0 || m == 0 {
-		return nil, errEmptyFFTConvolutionInputs
-	}
-
-	convLen := nextPow2(n + m - 1)
-
-	fft := fourier.NewCmplxFFT(convLen)
-
-	a := make([]complex128, convLen)
-	b := make([]complex128, convLen)
-
-	for i := range n {
-		a[i] = complex(signal[i], 0)
-	}
-	for i := range m {
-		b[i] = complex(kernel[i], 0)
-	}
-
-	A := fft.Coefficients(nil, a)
-	B := fft.Coefficients(nil, b)
-
-	for i := range convLen {
-		A[i] *= B[i]
-	}
-
-	c := fft.Sequence(nil, A)
-
-	out := make([]float64, n+m-1)
-	scale := float64(convLen) // gonum FFT is unnormalized
-	for i := range out {
-		out[i] = real(c[i]) / scale
-	}
-	return out, nil
+// isFlatScaled reports whether a scaled standard deviation is zero or
+// indistinguishable from floating-point noise relative to the signal's scaled
+// peak magnitude, or falls at or below the smallest normal float64 in unscaled
+// coordinates.
+func isFlatScaled(scaledSigma, scaledMaxAbs, scale float64) bool {
+	return scaledSigma == 0 ||
+		scaledSigma <= relZeroVarTol*scaledMaxAbs ||
+		scaledSigma <= smallestNormalFloat64*scale
 }
 
-// nextPow2 returns the smallest power of two >= x
-func nextPow2(x int) int {
-	p := 1
-	for p < x {
-		p <<= 1
+// powerOfTwoScale returns an exact power-of-two scale factor and its inverse so
+// extreme magnitudes (outside [extremeScaleLow, extremeScaleHigh]) are mapped
+// near O(1) with zero mantissa rounding before squaring.
+func powerOfTwoScale(maxAbs float64) (scale, invScale float64) {
+	if maxAbs <= smallestNormalFloat64 || (maxAbs >= extremeScaleLow && maxAbs <= extremeScaleHigh) {
+		return 1, 1
 	}
-	return p
+	_, exp := math.Frexp(maxAbs)
+	scaleExp := max(min(-exp, maxPowerOfTwoScaleExp), -maxPowerOfTwoScaleExp)
+	return math.Ldexp(1, scaleExp), math.Ldexp(1, -scaleExp)
 }
 
-// slidingMeanStddev computes the mean and standard deviation of every sliding
-// window in data of size windowSize.
-func slidingMeanStddev(data []float64, windowSize int) (means, sigmas []float64) {
-	n := len(data)
-	if windowSize > n {
+// welfordMeanStdDev computes the population mean (as anchor + relMean) and
+// standard deviation of values scaled by scale using anchor-shifted Welford's
+// algorithm so large DC offsets do not degrade mantissa precision.
+func welfordMeanStdDev(values []float64, scale float64) (anchor, relMean, sigma float64) {
+	anchor = values[0] * scale
+	var m2 float64
+	for i := 1; i < len(values); i++ {
+		u := values[i]*scale - anchor
+		delta := u - relMean
+		relMean += delta / float64(i+1)
+		delta2 := u - relMean
+		m2 += delta * delta2
+	}
+	return anchor, relMean, math.Sqrt(max(m2/float64(len(values)), 0))
+}
+
+// fftConvolveRealCircular computes the unnormalized circular convolution of
+// paddedSignal and paddedKernel using a real FFT. Both slices must have the
+// same non-zero length. The result overwrites paddedSignal in place and is
+// returned; divide each element by float64(len(paddedSignal)) to normalize.
+func fftConvolveRealCircular(paddedSignal, paddedKernel []float64) ([]float64, error) {
+	fftLen := len(paddedSignal)
+	if fftLen == 0 || len(paddedKernel) != fftLen {
+		return nil, errInvalidFFTInputs
+	}
+
+	fft := fourier.NewFFT(fftLen)
+
+	signalSpectrum := fft.Coefficients(nil, paddedSignal)
+	kernelSpectrum := fft.Coefficients(nil, paddedKernel)
+
+	for i := range signalSpectrum {
+		signalSpectrum[i] *= kernelSpectrum[i]
+	}
+
+	return fft.Sequence(paddedSignal, signalSpectrum), nil
+}
+
+// nextPowerOfTwo returns the smallest power of two >= x, or
+// ErrTimeSeriesTooLarge if the result would overflow int.
+func nextPowerOfTwo(x int) (int, error) {
+	if x <= 1 {
+		return 1, nil
+	}
+	shift := bits.Len(uint(x - 1))
+	if shift >= bits.UintSize-1 {
+		return 0, ErrTimeSeriesTooLarge
+	}
+	return 1 << shift, nil
+}
+
+type welfordState struct {
+	relMean float64
+	m2      float64
+	maxAbs  float64
+}
+
+// slidingStdDevAndMaxAbs computes the population standard deviation and maximum
+// absolute value of every sliding window of size windowSize in data using an
+// anchor-shifted two-stack (block prefix/suffix) Welford algorithm. It never
+// subtracts leaving elements, avoiding DC-offset cancellation and
+// transient-spike drift.
+func slidingStdDevAndMaxAbs(data []float64, windowSize int) (sigmas, maxAbs []float64) {
+	if windowSize <= 0 || windowSize > len(data) {
 		return nil, nil
 	}
 
-	means = make([]float64, n-windowSize+1)
-	sigmas = make([]float64, n-windowSize+1)
+	var dataMaxAbs float64
+	for _, v := range data {
+		if absV := math.Abs(v); absV > dataMaxAbs {
+			dataMaxAbs = absV
+		}
+	}
+	scale, invScale := powerOfTwoScale(dataMaxAbs)
+	sigmas, maxAbs = slidingStdDevAndMaxAbsScaled(data, windowSize, scale)
+	if invScale != 1 {
+		for i := range sigmas {
+			sigmas[i] *= invScale
+			maxAbs[i] *= invScale
+		}
+	}
+	return sigmas, maxAbs
+}
+
+func slidingStdDevAndMaxAbsScaled(data []float64, windowSize int, scale float64) (scaledSigmas, scaledMaxAbs []float64) {
+	n := len(data)
+	if windowSize <= 0 || windowSize > n {
+		return nil, nil
+	}
+
+	numWindows := n - windowSize + 1
+	scaledSigmas = make([]float64, numWindows)
+	scaledMaxAbs = make([]float64, numWindows)
+	suffix := make([]welfordState, windowSize)
 	windowSizeF64 := float64(windowSize)
 
-	// Initialize the first window
-	var sum, sumOfSquares float64
-	for i := range windowSize {
-		sum += data[i]
-		sumOfSquares += data[i] * data[i]
-	}
-	means[0] = sum / windowSizeF64
-	variance := sumOfSquares/windowSizeF64 - means[0]*means[0]
-	if variance < 0 { // handle floating point imprecision, prevent sqrt of negative value
-		variance = 0
-	}
-	sigmas[0] = math.Sqrt(variance)
+	for blockStart := 0; blockStart < numWindows; blockStart += windowSize {
+		// Build right-to-left anchor-shifted Welford suffix states for the full
+		// block [blockStart, blockStart+windowSize).
+		last := blockStart + windowSize - 1
+		sAnchor := data[last] * scale
+		var sRelMean, sM2 float64
+		sMaxAbs := math.Abs(sAnchor)
+		suffix[windowSize-1] = welfordState{relMean: 0, m2: 0, maxAbs: sMaxAbs}
 
-	// Slide the window and update mean and standard deviations incrementally
-	for i := 1; i <= n-windowSize; i++ {
-		// NOTE: Testing finds that there is not significant floating point
-		// accumulation error due to the incremental updates to sum and
-		// sumOfSquares for the lengths of time-series and queries an order of
-		// magnitude greater than I am interested in evaluating, so this
-		// algorithm does not attempt to limit floating point accumulation
-		// error. If this is determined to be an issue at a future point, an
-		// easy solution would be to fully recompute sum and sumOfSquares for
-		// one out of every 100,000 (or 1 million, or whatever); e.g.,
-		// if i%100_000 == 0.
-
-		// Remove the element leaving the window
-		oldValue := data[i-1]
-		sum -= oldValue
-		sumOfSquares -= oldValue * oldValue
-
-		// Add the element entering the window
-		newValue := data[i+windowSize-1]
-		sum += newValue
-		sumOfSquares += newValue * newValue
-
-		// Compute the mean and standard deviation for the updated window
-		means[i] = sum / windowSizeF64
-		variance = sumOfSquares/windowSizeF64 - means[i]*means[i]
-		if variance < 0 { // handle floating point imprecision, prevent sqrt of negative value
-			variance = 0
+		for k := windowSize - 2; k >= 0; k-- {
+			x := data[blockStart+k] * scale
+			u := x - sAnchor
+			count := float64(windowSize - k)
+			delta := u - sRelMean
+			sRelMean += delta / count
+			delta2 := u - sRelMean
+			sM2 += delta * delta2
+			if absX := math.Abs(x); absX > sMaxAbs {
+				sMaxAbs = absX
+			}
+			suffix[k] = welfordState{relMean: sRelMean, m2: sM2, maxAbs: sMaxAbs}
 		}
-		sigmas[i] = math.Sqrt(variance)
+
+		// Window starting at blockStart is the entire block.
+		scaledSigmas[blockStart] = math.Sqrt(max(suffix[0].m2/windowSizeF64, 0))
+		scaledMaxAbs[blockStart] = suffix[0].maxAbs
+
+		// Stream left-to-right anchor-shifted Welford prefix states for the
+		// next block and merge with suffix states via Chan's parallel variance
+		// formula.
+		split := blockStart + windowSize
+		limit := min(windowSize-1, numWindows-1-blockStart)
+		var pAnchor, pRelMean, pM2, pMaxAbs float64
+		for offset := 1; offset <= limit; offset++ {
+			x := data[split+offset-1] * scale
+			if offset == 1 {
+				pAnchor = x
+				pRelMean = 0
+				pM2 = 0
+				pMaxAbs = math.Abs(x)
+			} else {
+				u := x - pAnchor
+				delta := u - pRelMean
+				pRelMean += delta / float64(offset)
+				delta2 := u - pRelMean
+				pM2 += delta * delta2
+				if absX := math.Abs(x); absX > pMaxAbs {
+					pMaxAbs = absX
+				}
+			}
+
+			left := suffix[offset]
+			nLeft := float64(windowSize - offset)
+			nRight := float64(offset)
+			delta := (pAnchor - sAnchor) + (pRelMean - left.relMean)
+			combinedM2 := left.m2 + pM2 + delta*delta*(nLeft*nRight/windowSizeF64)
+
+			windowIdx := blockStart + offset
+			scaledSigmas[windowIdx] = math.Sqrt(max(combinedM2/windowSizeF64, 0))
+			scaledMaxAbs[windowIdx] = max(left.maxAbs, pMaxAbs)
+		}
 	}
 
-	return means, sigmas
+	return scaledSigmas, scaledMaxAbs
 }
